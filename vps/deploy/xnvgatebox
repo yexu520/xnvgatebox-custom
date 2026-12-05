@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-status}" in
+  install|update) shift; exec bash /usr/local/lib/xnvgatebox/install.sh --mode vps "$@" ;;
+  uninstall) shift; exec python3 /usr/local/lib/xnvgatebox/deploy/uninstall.py "$@" ;;
+  version) exec /usr/local/bin/xnvgatebox-fanout -version ;;
+  check-update)
+    python3 - <<'PY'
+import pathlib,json,urllib.request
+current=pathlib.Path('/usr/local/lib/xnvgatebox/VERSION').read_text().strip()
+try:
+ req=urllib.request.Request('https://api.github.com/repos/hanhaoops/xnvgatebox/releases/latest',headers={'Accept':'application/vnd.github+json','User-Agent':'xnvgatebox-updater'})
+ with urllib.request.urlopen(req,timeout=15) as r:latest=json.load(r)
+ print('当前版本：'+current);print('最新正式版：'+latest['tag_name']);print('在线更新：管理页「设置 → 版本与更新」，或 xnvgatebox update')
+except (OSError,ValueError,KeyError):raise SystemExit('检查更新失败，请稍后重试')
+PY
+    ;;
+  update-status) exec python3 /usr/local/lib/xnvgatebox/deploy/installer.py status ;;
+  status) systemctl --no-pager status xnvgatebox-fanout.service xnvgatebox-pool.timer ;;
+  refresh) exec python3 /usr/local/lib/xnvgatebox/scripts/toolbox.py --config /etc/xnvgatebox/pool.json pool --output /var/lib/xnvgatebox/pool --schedule-dir /var/lib/xnvgatebox/fanout ;;
+  restart) systemctl restart xnvgatebox-fanout.service ;;
+  set-port)
+    [[ -n ${2:-} ]] || { echo '用法：xnvgatebox set-port <1-65535>，例如 xnvgatebox set-port 18099'; exit 1; }
+    [[ $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 65535 ]] || { echo '管理端口须为 1-65535'; exit 1; }
+    python3 - "$2" <<'PY'
+import json, os, pathlib, socket, sys
+new = int(sys.argv[1])
+p = pathlib.Path('/var/lib/xnvgatebox/fanout/settings.json')
+if not p.exists():
+    raise SystemExit('未找到管理设置（/var/lib/xnvgatebox/fanout/settings.json），请先安装')
+settings = json.loads(p.read_text())
+if not isinstance(settings, dict):
+    raise SystemExit('管理设置格式无效，未做任何修改')
+old = settings.get('port')
+if old == new:
+    print(f'管理端口已是 {new}，无需修改')
+    raise SystemExit(0)
+# 先确认新端口确实空闲，再写盘重启；被占用时旧端口保持不变。
+s = socket.socket()
+try:
+    s.bind(('0.0.0.0', new))
+finally:
+    s.close()
+settings['port'] = new
+tmp = p.with_name('.settings.json-' + str(os.getpid()))
+with open(tmp, 'w', encoding='utf-8') as f:
+    os.chmod(tmp, 0o600)
+    json.dump(settings, f, ensure_ascii=False, indent=2)
+    f.flush(); os.fsync(f.fileno())
+os.replace(tmp, p)
+print(f'管理端口：{old} -> {new}，正在重启服务…')
+PY
+    systemctl restart xnvgatebox-fanout.service
+    exec "$0" access
+    ;;
+  access)
+    python3 - <<'PY'
+import pathlib,json,http.client,urllib.parse
+p=pathlib.Path('/var/lib/xnvgatebox/fanout');s=json.loads((p/'settings.json').read_text());base='/'+(p/'basepath').read_text().strip().strip('/');password=(p/'password').read_text().strip()
+listen=s.get('listen_addr') or '0.0.0.0';host='127.0.0.1' if listen in ('0.0.0.0','all','::') else listen
+public='<VPS公网IP>'
+try:
+ c=http.client.HTTPConnection(host,int(s['port']),timeout=3);c.request('POST',base+'/login',urllib.parse.urlencode({'password':password}),{'Content-Type':'application/x-www-form-urlencoded'});r=c.getresponse();r.read();cookie=r.getheader('Set-Cookie','').split(';')[0]
+ c.request('GET',base+'/api/exits',headers={'Cookie':cookie});r=c.getresponse();view=json.loads(r.read());public=view.get('public_ip') or public;c.close()
+except (OSError,ValueError,http.client.HTTPException):pass
+if listen in ('127.0.0.1','::1','localhost'):public='127.0.0.1'
+print('管理地址：http://'+public+':'+str(s['port'])+base+'/');print('管理密码：'+password)
+if public=='127.0.0.1':print('当前只允许本机访问，请使用 SSH 端口转发。')
+PY
+    ;;
+  *) echo '用法：xnvgatebox {version|check-update|update [--version vX.Y.Z]|update-status|status|refresh|restart|set-port <1-65535>|access|uninstall [--dry-run] [--purge] [--legacy] [--yes]}'; exit 1 ;;
+esac
